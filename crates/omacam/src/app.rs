@@ -133,6 +133,31 @@ fn no_cameras_timed_out(waiting_since: Option<Instant>, now: Instant) -> bool {
     waiting_since.is_some_and(|since| now.saturating_duration_since(since) >= NO_CAMERAS_AFTER)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeAction {
+    Ignore,
+    CloseProPanel,
+    CloseWindow,
+    GoHome,
+}
+
+fn escape_action(
+    recording: bool,
+    capturing: bool,
+    pro_panel_open: bool,
+    has_cameras: bool,
+) -> EscapeAction {
+    if recording || capturing {
+        EscapeAction::Ignore
+    } else if pro_panel_open {
+        EscapeAction::CloseProPanel
+    } else if !has_cameras {
+        EscapeAction::CloseWindow
+    } else {
+        EscapeAction::GoHome
+    }
+}
+
 enum Msg {
     Event(Event),
     /// The newest frame is in the frame slot.
@@ -1229,7 +1254,7 @@ impl App {
                     if no_cameras_timed_out(self.waiting_since.get(), now) {
                         self.spinner.set_spinning(false);
                         self.spinner.set_visible(false);
-                        self.status.set_label("No cameras found");
+                        self.status.set_label("No cameras found yet");
                         self.close_button.set_visible(true);
                         self.status_box.set_can_target(true);
                     } else {
@@ -2014,17 +2039,33 @@ impl App {
                 return glib::Propagation::Proceed;
             };
             if key == gdk::Key::Escape {
-                let has_cameras = a
+                let (has_cameras, capturing) = a
                     .controller
                     .borrow()
                     .as_ref()
-                    .is_some_and(|c| c.has_cameras());
-                if !has_cameras
-                    || std::process::Command::new("omamobile-home")
-                        .spawn()
-                        .is_err()
-                {
-                    a.window.close();
+                    .map_or((false, false), |c| (c.has_cameras(), c.view().capturing));
+                let recording = a.recording.borrow().is_some();
+                let pro_panel_open = a
+                    .pro_panel
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.root.is_visible());
+                match escape_action(recording, capturing, pro_panel_open, has_cameras) {
+                    EscapeAction::Ignore => {}
+                    EscapeAction::CloseProPanel => {
+                        if a.pro_toggle.is_active() {
+                            a.pro_toggle.set_active(false);
+                        } else {
+                            a.set_pro(false);
+                        }
+                    }
+                    EscapeAction::CloseWindow => a.window.close(),
+                    EscapeAction::GoHome => {
+                        if let Err(e) = go_home() {
+                            tracing::debug!(error = %e, "omamobile-home");
+                            a.window.close();
+                        }
+                    }
                 }
                 return glib::Propagation::Stop;
             }
@@ -2116,7 +2157,7 @@ impl App {
         {
             self.spinner.set_spinning(false);
             self.spinner.set_visible(false);
-            self.status.set_label("No cameras found");
+            self.status.set_label("No cameras found yet");
             self.close_button.set_visible(true);
             self.status_box.set_can_target(true);
         }
@@ -2896,6 +2937,16 @@ fn encode_and_write(
     Ok((path, photo::thumbnail(&img)))
 }
 
+/// Return to the Omamobile home screen without leaving a zombie process.
+fn go_home() -> Result<(), glib::Error> {
+    let argv = [std::ffi::OsStr::new("omamobile-home")];
+    gio::Subprocess::newv(
+        &argv,
+        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+    )
+    .map(|_| ())
+}
+
 /// The freedesktop camera shutter sound, through libcanberra's player, or
 /// PipeWire's or PulseAudio's player on the sound file. Fire and forget.
 fn play_shutter_sound() {
@@ -3015,7 +3066,7 @@ fn luma_histogram(px: &[u8], w: u32, h: u32, stride: u32, bins: usize) -> Vec<f3
 
 #[cfg(test)]
 mod tests {
-    use super::{no_cameras_timed_out, NO_CAMERAS_AFTER};
+    use super::{escape_action, no_cameras_timed_out, EscapeAction, NO_CAMERAS_AFTER};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3031,5 +3082,48 @@ mod tests {
             Some(start),
             start + NO_CAMERAS_AFTER + Duration::from_secs(5)
         ));
+    }
+
+    #[test]
+    fn escape_action_precedence() {
+        // Recording blocks Escape regardless of other state.
+        for capturing in [false, true] {
+            for pro_panel_open in [false, true] {
+                for has_cameras in [false, true] {
+                    assert_eq!(
+                        escape_action(true, capturing, pro_panel_open, has_cameras),
+                        EscapeAction::Ignore
+                    );
+                }
+            }
+        }
+        // Capturing (photo or burst) blocks Escape regardless of other state.
+        for pro_panel_open in [false, true] {
+            for has_cameras in [false, true] {
+                assert_eq!(
+                    escape_action(false, true, pro_panel_open, has_cameras),
+                    EscapeAction::Ignore
+                );
+            }
+        }
+        // Open Pro panel closes before navigating home or closing the window.
+        assert_eq!(
+            escape_action(false, false, true, true),
+            EscapeAction::CloseProPanel
+        );
+        assert_eq!(
+            escape_action(false, false, true, false),
+            EscapeAction::CloseProPanel
+        );
+        // No cameras closes the window directly.
+        assert_eq!(
+            escape_action(false, false, false, false),
+            EscapeAction::CloseWindow
+        );
+        // Idle with cameras goes home.
+        assert_eq!(
+            escape_action(false, false, false, true),
+            EscapeAction::GoHome
+        );
     }
 }
